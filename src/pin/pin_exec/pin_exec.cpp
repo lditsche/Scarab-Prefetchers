@@ -1,0 +1,479 @@
+/* Copyright 2020 HPS/SAFARI Research Groups
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+#include <algorithm>
+#include <cinttypes>
+#include <elf.h>
+#include <fstream>
+#include <iostream>
+#include <signal.h>
+#include <sys/mman.h>
+#include <syscall.h>
+#include <unordered_map>
+#include <vector>
+
+#undef UNUSED
+#undef WARNING
+
+#include "pin.H"
+#ifdef ENABLE_PINPLAY
+#include <fcntl.h>
+#include <sstream>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "pinplay.H"
+#include "sde-init.H"
+#include "sde-pinplay-supp.H"
+#ifndef ARCH_SET_FS
+#define ARCH_SET_FS 0x1002  // linux: arch/x86/include/uapi/asm/prctl.h
+#endif
+#endif
+
+#undef UNUSED
+#undef WARNING
+
+#include "analysis_functions.h"
+#include "exception_handling.h"
+#include "globals.h"
+#include "read_mem_map.h"
+#include "scarab_interface.h"
+#include "utils.h"
+
+// scarab files
+#include "../pin_lib/decoder.h"
+#include "../pin_lib/message_queue_interface_lib.h"
+#include "../pin_lib/pin_scarab_common_lib.h"
+
+/* ===================================================================== */
+
+/* ===================================================================== */
+/* ===================================================================== */
+
+KNOB<string> KnobOutputFile(KNOB_MODE_WRITEONCE, "pintool", "scarab_pintool_out", "",
+                            "specify file name for pintool output");
+
+KNOB<string> KnobSocketPath(KNOB_MODE_WRITEONCE, "pintool", "socket_path",
+                            "./pin_exec_driven_fe_socket.temp",
+                            "specify socket path to communicate with Scarab");
+
+KNOB<UINT32> KnobCoreId(KNOB_MODE_WRITEONCE, "pintool", "core_id", "0",
+                        "The ID of the Scarab core to connect to");
+
+KNOB<UINT32> KnobMaxBufferSize(
+  KNOB_MODE_WRITEONCE, "pintool", "max_buffer_size", "8",
+  "pintool buffers up to (max_buffer_size-2) instructions for sending");
+
+KNOB<UINT64> KnobHyperFastForwardCount(
+  KNOB_MODE_WRITEONCE, "pintool", "hyper_fast_forward_count", "0",
+  "pin quickly skips close to hyper_ffc instructions");
+KNOB<UINT64> KnobFastForwardCount(
+  KNOB_MODE_WRITEONCE, "pintool", "fast_forward_count", "0",
+  "After skipping hyper_ffc, pin skips exactly (ffc-1) instructions");
+// TODO_b: why is this UINT64 instead of bool?
+KNOB<UINT64> KnobFastForwardToStartInst(
+  KNOB_MODE_WRITEONCE, "pintool", "fast_forward_to_start_inst", "0",
+  "Pin skips instructions until start instruction is found");
+KNOB<bool>   KnobHeartbeatEnabled(KNOB_MODE_WRITEONCE, "pintool", "heartbeat",
+                                "false",
+                                "Periodically output heartbeat messages");
+KNOB<UINT64> KnobDebugPrintStartUid(
+  KNOB_MODE_WRITEONCE, "pintool", "debug_print_start_uid", "0",
+  "Start printing debug prints at this UID (inclusive)");
+KNOB<UINT64> KnobDebugPrintEndUid(KNOB_MODE_WRITEONCE, "pintool",
+                                  "debug_print_end_uid", "18446744073709551615",
+                                  "Stop printing debug prints after this UID");
+KNOB<UINT64> KnobStartRip(KNOB_MODE_WRITEONCE, "pintool", "rip", "0",
+                          "the starting rip of the program");
+
+KNOB<bool> KnobTrackAtInstrumentation(KNOB_MODE_WRITEONCE, "pintool", "track_at_instr", "true",
+                                      "Track RIP at instrumentation time instead of execution time");
+
+// PinPlay note: with the SDE pinkit, libsde provides pinplay_engine and the
+// -log/-replay knobs; the tool just inits through SDE (see main), so nothing is
+// declared here.
+/* ===================================================================== */
+/* ===================================================================== */
+
+namespace {
+
+INT32 Usage() {
+  cerr << "Pintool based exec frontend for scarab simulator" << endl << endl;
+  cerr << KNOB_BASE::StringKnobSummary() << endl;
+  return -1;
+}
+
+#ifdef ENABLE_PINPLAY
+// PinPlay restores the pinball's pages as rwx. Put the code segments back to r-x, so a
+// wrong-path store into code faults (and is handled) instead of changing the code.
+void protect_code_segments(THREADID, CONTEXT*, INT32, VOID*) {
+  for (IMG img = APP_ImgHead(); IMG_Valid(img); img = IMG_Next(img)) {
+    FILE* f = fopen(IMG_Name(img).c_str(), "rb");
+    if (!f)
+      continue;
+    Elf64_Ehdr eh;
+    std::vector<Elf64_Phdr> phdrs;
+    if (fread(&eh, sizeof eh, 1, f) == 1 && eh.e_phentsize == sizeof(Elf64_Phdr) &&
+        fseek(f, eh.e_phoff, SEEK_SET) == 0) {
+      phdrs.resize(eh.e_phnum);
+      phdrs.resize(fread(phdrs.data(), sizeof(Elf64_Phdr), eh.e_phnum, f));
+    }
+    fclose(f);
+    auto first = std::find_if(phdrs.begin(), phdrs.end(), [](const Elf64_Phdr& p) { return p.p_type == PT_LOAD; });
+    if (first == phdrs.end())
+      continue;
+    ADDRINT bias = IMG_LowAddress(img) - first->p_vaddr;
+    for (const Elf64_Phdr& p : phdrs) {
+      if (p.p_type != PT_LOAD || !(p.p_flags & PF_X) || (p.p_flags & PF_W))
+        continue;
+      ADDRINT lo = (bias + p.p_vaddr) & ~0xFFFUL;
+      ADDRINT hi = (bias + p.p_vaddr + p.p_memsz + 0xFFF) & ~0xFFFUL;
+      if (hi > lo)
+        mprotect((void*)lo, hi - lo, PROT_READ | PROT_EXEC);
+    }
+  }
+}
+
+// -replay:injection 0 runs the region's syscalls for real, but nullapp has none of the
+// recorded fds open. Reopen them from <basename>.fds ("<fd> <mode> <path> <offset>").
+void sync_fds() {
+  KNOB_BASE* basename = KNOB_BASE::FindKnob("replay:basename");
+  if (!basename || basename->NumberOfValues() == 0)
+    return;
+  std::ifstream in((basename->ValueString(0) + ".fds").c_str());
+  std::string line, mode, path;
+  int fd;
+  long long offset;
+  while (std::getline(in, line)) {
+    if (!(std::istringstream(line) >> fd >> mode >> path >> offset) || fd <= 2)
+      continue;
+    int src = open(path.c_str(), mode == "r" ? O_RDONLY : O_RDWR);
+    if (src < 0 || dup2(src, fd) < 0 || lseek(fd, offset, SEEK_SET) != offset) {
+      *out << "ERROR: sync_fds: fd " << fd << " " << path << " errno=" << errno << endl;
+      PIN_ExitProcess(1);
+    }
+    close(src);
+  }
+}
+
+void sync_fs_base(THREADID tid, CONTEXT* ctxt, INT32, VOID*) {
+  ADDRINT fsb = 0;
+  PIN_GetContextRegval(ctxt, REG_SEG_FS_BASE, (UINT8*)&fsb);
+  // ARCH_SET_FS, 0x1002 (ref. arch/x86/include/uapi/asm/prctl.h)
+  if (syscall(SYS_arch_prctl, ARCH_SET_FS, fsb) != 0) {
+    *out << "ERROR: tid=" << tid << " arch_prctl(ARCH_SET_FS, 0x" << hex << fsb << dec << ") failed, errno=" << errno
+         << endl;
+    PIN_ExitProcess(1);
+  }
+}
+
+ADDRINT brk_req = 0;
+
+void sync_brk_entry(THREADID, CONTEXT* ctxt, SYSCALL_STANDARD std, VOID*) {
+  brk_req = (PIN_GetSyscallNumber(ctxt, std) == SYS_brk) ? PIN_GetSyscallArgument(ctxt, std, 0) : 0;
+  if (brk_req)
+    PIN_SetSyscallNumber(ctxt, std, SYS_getpid);
+}
+
+void sync_brk_exit(THREADID, CONTEXT* ctxt, SYSCALL_STANDARD std, VOID*) {
+  if (brk_req)
+    PIN_SetSyscallReturn(ctxt, std, brk_req);
+}
+#endif
+
+void insert_logging(const INS& ins) {
+  if(INS_Category(ins) == XED_CATEGORY_COND_BR) {
+    INS_InsertCall(ins, IPOINT_BEFORE, AFUNPTR(logging), IARG_ADDRINT,
+                   INS_NextAddress(ins), IARG_ADDRINT, INS_Address(ins),
+                   IARG_BOOL, INS_HasFallThrough(ins), IARG_BRANCH_TAKEN,
+                   IARG_END);
+  } else {
+    INS_InsertCall(ins, IPOINT_BEFORE, AFUNPTR(logging), IARG_ADDRINT,
+                   INS_NextAddress(ins), IARG_ADDRINT, INS_Address(ins),
+                   IARG_BOOL, INS_HasFallThrough(ins), IARG_BOOL, false,
+                   IARG_END);
+  }
+}
+
+void insert_check_for_magic_instructions(const INS& ins) {
+  if(INS_IsXchg(ins) && INS_OperandReg(ins, 0) == REG_GCX &&
+     INS_OperandReg(ins, 1) == REG_GCX) {
+    INS_InsertCall(ins, IPOINT_BEFORE, (AFUNPTR)handle_scarab_marker,
+                   IARG_REG_VALUE, REG_RCX, IARG_END);
+  }
+}
+
+void insert_processing_for_syscalls(const INS& ins) {
+  INS_InsertCall(ins, IPOINT_BEFORE, AFUNPTR(process_syscall), IARG_INST_PTR,
+                 IARG_SYSCALL_NUMBER, IARG_SYSARG_VALUE, 0, IARG_SYSARG_VALUE,
+                 1, IARG_SYSARG_VALUE, 2, IARG_SYSARG_VALUE, 3,
+                 IARG_SYSARG_VALUE, 4, IARG_SYSARG_VALUE, 5, IARG_CONTEXT,
+                 IARG_BOOL, INS_IsSyscall(ins), IARG_END);
+}
+
+void insert_checks_for_control_flow(const INS& ins) {
+  if(INS_IsRet(ins)) {
+    INS_InsertCall(ins, IPOINT_BEFORE, AFUNPTR(check_ret_control_ins),
+                   IARG_MEMORYREAD_EA, IARG_MEMORYREAD_SIZE, IARG_CONTEXT,
+                   IARG_END);
+  } else if(INS_IsBranchOrCall(ins)) {
+    if(INS_IsDirectBranchOrCall(ins)) {
+      if(INS_Category(ins) == XED_CATEGORY_COND_BR) {
+        INS_InsertCall(ins, IPOINT_BEFORE, AFUNPTR(check_nonret_control_ins),
+                       IARG_BRANCH_TAKEN, IARG_ADDRINT,
+                       INS_DirectBranchOrCallTargetAddress(ins), IARG_END);
+      } else {
+        INS_InsertCall(ins, IPOINT_BEFORE, AFUNPTR(check_nonret_control_ins),
+                       IARG_BOOL, true, IARG_ADDRINT,
+                       INS_DirectBranchOrCallTargetAddress(ins), IARG_END);
+      }
+    } else if(INS_IsMemoryRead(ins)) {
+      INS_InsertCall(ins, IPOINT_BEFORE,
+                     AFUNPTR(check_nonret_control_mem_target), IARG_BOOL, true,
+                     IARG_MEMORYREAD_EA, IARG_MEMORYREAD_SIZE, IARG_END);
+    } else if(INS_MaxNumRRegs(ins) > 0) {
+      INS_InsertCall(ins, IPOINT_BEFORE, AFUNPTR(check_nonret_control_ins),
+                     IARG_BOOL, true, IARG_REG_VALUE, INS_RegR(ins, 0),
+                     IARG_END);
+    } else {
+      // Force WPNM
+      INS_InsertCall(ins, IPOINT_BEFORE,
+                     AFUNPTR(check_nonret_control_mem_target), IARG_BOOL, true,
+                     IARG_ADDRINT, 0, IARG_UINT32, 0, IARG_END);
+    }
+  }
+}
+
+void insert_processing_for_nonsyscall_instructions(const INS& ins) {
+  if(!INS_IsMemoryWrite(ins)) {
+    INS_InsertCall(ins, IPOINT_BEFORE, (AFUNPTR)before_ins_no_mem, IARG_CONTEXT,
+                   IARG_END);
+  } else {
+    if (!INS_HasScatteredMemoryAccess(ins)) {
+      // Single memory op (known size); scatter/gather -> multi-mem path below
+      INS_InsertCall(ins, IPOINT_BEFORE, (AFUNPTR)before_ins_one_mem,
+                     IARG_CONTEXT, IARG_MEMORYWRITE_EA, IARG_MEMORYWRITE_SIZE,
+                     IARG_END);
+    } else {
+      // Multiple memory ops
+      INS_InsertCall(ins, IPOINT_BEFORE, (AFUNPTR)before_ins_multi_mem,
+                     IARG_CONTEXT, IARG_MULTI_MEMORYACCESS_EA, IARG_BOOL,
+                     INS_IsVscatter(ins), IARG_END);
+    }
+  }
+}
+
+void instrumentation_func_per_trace(TRACE trace, void* v) {
+#ifdef DEBUG_PRINT
+  stringstream instructions_ss;
+
+  for(BBL bbl = TRACE_BblHead(trace); BBL_Valid(bbl); bbl = BBL_Next(bbl)) {
+    for(INS ins = BBL_InsHead(bbl); INS_Valid(ins); ins = INS_Next(ins)) {
+      instructions_ss << "0x" << hex << INS_Address(ins) << endl;
+    }
+  }
+
+  DBG_PRINT(uid_ctr, dbg_print_start_uid, dbg_print_end_uid,
+            "Instrumenting Trace at address 0x%p. Instructions:\n%s\n",
+            (void*)TRACE_Address(trace), instructions_ss.str().c_str());
+#endif
+
+  // used to be IPOINT_ANYWHERE
+  if(hyper_ff) {
+    for(BBL bbl = TRACE_BblHead(trace); BBL_Valid(bbl); bbl = BBL_Next(bbl)) {
+      UINT32 non_rep_count = 0;
+      for (INS ins = BBL_InsHead(bbl); INS_Valid(ins); ins = INS_Next(ins)) {
+        if (INS_HasRealRep(ins)) {
+          INS_InsertCall(ins, IPOINT_BEFORE, (AFUNPTR)docount_rep, IARG_FAST_ANALYSIS_CALL, IARG_INST_PTR, IARG_END);
+        } else {
+          non_rep_count++;
+        }
+      }
+
+      if (non_rep_count > 0) {
+        BBL_InsertCall(bbl, IPOINT_BEFORE, (AFUNPTR)docount, IARG_FAST_ANALYSIS_CALL, IARG_UINT32, non_rep_count,
+                       IARG_END);
+      }
+    }
+  }
+}
+
+void track_rip_at_execution(ADDRINT ip) {
+  if (!on_wrongpath) {
+    instrumented_rip_tracker.insert(ip);
+  }
+}
+
+void instrumentation_func_per_instruction(INS ins, void* v) {
+  if(!started) {
+    INS_InsertCall(ins, IPOINT_BEFORE, (AFUNPTR)redirect, IARG_CONTEXT,
+                   IARG_END);
+  } else {
+    if(!hyper_ff) {
+      if (track_at_instr)
+        instrumented_rip_tracker.insert(INS_Address(ins));
+      else
+        INS_InsertCall(ins, IPOINT_BEFORE, (AFUNPTR)track_rip_at_execution, IARG_INST_PTR, IARG_END);
+
+      DBG_PRINT(uid_ctr, dbg_print_start_uid, dbg_print_end_uid,
+                "Instrument from Instruction() eip=%" PRIx64 "\n",
+                (uint64_t)INS_Address(ins));
+
+      insert_logging(ins);
+      insert_check_for_magic_instructions(ins);
+
+      // Inserting functions to create a compressed op
+      pin_decoder_insert_analysis_functions(ins);
+
+      // Re-stage the mailbox at IPOINT_AFTER (runs after create_compressed_op_after) so the staged
+      // copy carries the destination register values, which are only produced at AFTER.
+      if (INS_IsValidForIpointAfter(ins))
+        INS_InsertCall(ins, IPOINT_AFTER, (AFUNPTR)after_ins_restage_op, IARG_INST_PTR, IARG_END);
+
+      xed_decoded_inst_t* xed_ins = INS_XedDec(ins);
+      if(INS_IsSyscall(ins) || is_ifetch_barrier(xed_ins)) {
+        insert_processing_for_syscalls(ins);
+      } else {
+        insert_checks_for_control_flow(ins);
+        insert_processing_for_nonsyscall_instructions(ins);
+      }
+
+#ifdef DEBUG_PRINT
+      stringstream ss;
+      if(INS_IsDirectBranchOrCall(ins)) {
+        ss << "0x" << hex << INS_DirectBranchOrCallTargetAddress(ins);
+      } else {
+        ss << "(not a direct branch or call)";
+      }
+
+      DBG_PRINT(uid_ctr, dbg_print_start_uid, dbg_print_end_uid,
+                "Leaving Instrument from Instruction() eip=%" PRIx64
+                ", %s, direct target: %s\n",
+                (uint64_t)INS_Address(ins), INS_Mnemonic(ins).c_str(),
+                ss.str().c_str());
+#endif
+    }
+  }
+}
+
+}  // namespace
+
+void Fini(INT32 code, void* v) {
+  DBG_PRINT(uid_ctr, dbg_print_start_uid, dbg_print_end_uid,
+            "Fini reached, app exit code=%d\n.", code);
+  *out << "End of program reached, disconnect from Scarab.\n" << endl;
+  scarab->disconnect();
+  *out << "Pintool Fini Reached.\n" << endl;
+}
+
+int main(int argc, char* argv[]) {
+#if DEBUG_PRINT
+  setbuf(stdout, NULL);
+#endif
+
+  // Read memmap for process
+  page_table = new pageTableStruct();
+  update_page_table(page_table);
+
+#ifdef ENABLE_PINPLAY
+  // SDE owns the pinplay engine and the -log/-replay knobs; init through SDE so a
+  // pinball can be replayed deterministically instead of running the live program.
+  (void)&Usage;  // unused on the SDE init path
+  PIN_InitSymbols();
+  sde_pin_init(argc, argv);
+  sde_init();
+  sync_fds();
+#else
+  if(PIN_Init(argc, argv)) {
+    return Usage();
+  }
+#endif
+
+  // if no start EIP was specified, then we don't need to redirect,
+  // and so we have "started"
+  started   = (0 == KnobStartRip.Value());
+  start_rip = KnobStartRip.Value();
+
+  track_at_instr = KnobTrackAtInstrumentation.Value();
+
+  heartbeat_enabled = KnobHeartbeatEnabled.Value();
+  max_buffer_size   = KnobMaxBufferSize.Value();
+
+  fast_forward_count = KnobFastForwardCount.Value();
+  fast_forward_to_pin_start =
+    (fast_forward_count = KnobFastForwardToStartInst.Value());
+  hyper_fast_forward_count = KnobHyperFastForwardCount.Value() -
+                             hyper_fast_forward_delta;
+  orig_hyper_fast_forward_count = KnobHyperFastForwardCount.Value();
+
+  dbg_print_start_uid = KnobDebugPrintStartUid.Value();
+  dbg_print_end_uid   = KnobDebugPrintEndUid.Value();
+
+  register_signal_handlers();
+
+  hyper_ff = false;
+  if(hyper_fast_forward_count > 0) {
+    hyper_ff = true;
+    *out << "Entering Hyper Fast Forward Mode: " << hyper_fast_forward_count
+         << " ins remaining" << endl;
+  } else if(fast_forward_count > 0) {
+    if(fast_forward_to_pin_start) {
+      *out << "Entering Fast Forward Mode: looking for start instruction"
+           << endl;
+    } else {
+      *out << "Entering Fast Forward Mode: " << fast_forward_count
+           << " ins remaining" << endl;
+    }
+  }
+
+  max_buffer_size = KnobMaxBufferSize.Value();
+  string fileName = KnobOutputFile.Value();
+
+  if(!fileName.empty()) {
+    out = new std::ofstream(fileName.c_str());
+  }
+
+  pin_decoder_init(true, out);
+
+  // Register function to be called to instrument traces
+  TRACE_AddInstrumentFunction(instrumentation_func_per_trace, 0);
+  INS_AddInstrumentFunction(instrumentation_func_per_instruction, 0);
+
+  // Register function to be called when the application exits
+  PIN_AddFiniFunction(Fini, 0);
+
+  scarab = new Client(KnobSocketPath, KnobCoreId);
+
+#ifdef ENABLE_PINPLAY
+  PIN_AddThreadStartFunction(protect_code_segments, 0);
+  PIN_AddThreadStartFunction(sync_fs_base, 0);
+  PIN_AddSyscallEntryFunction(sync_brk_entry, 0);
+  PIN_AddSyscallExitFunction(sync_brk_exit, 0);
+#endif
+
+  // Start the program, never returns
+  PIN_StartProgram();
+  return 0;
+}
+
+/* ===================================================================== */
+/* eof */
+/* ===================================================================== */

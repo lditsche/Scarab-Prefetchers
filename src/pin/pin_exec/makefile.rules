@@ -1,0 +1,159 @@
+##############################################################
+#
+# This file includes all the test targets as well as all the
+# non-default build rules and test recipes.
+#
+##############################################################
+
+
+##############################################################
+#
+# Test targets
+#
+##############################################################
+
+###### Place all generic definitions here ######
+
+# This defines tests which run tools of the same name.  This is simply for convenience to avoid
+# defining the test name twice (once in TOOL_ROOTS and again in TEST_ROOTS).
+# Tests defined here should not be defined in TOOL_ROOTS and TEST_ROOTS.
+TEST_TOOL_ROOTS := pin_exec
+
+# This defines the tests to be run that were not already defined in TEST_TOOL_ROOTS.
+TEST_ROOTS :=
+
+# This defines the tools which will be run during the the tests, and were not already defined in
+# TEST_TOOL_ROOTS.
+TOOL_ROOTS :=
+
+# This defines the static analysis tools which will be run during the the tests. They should not
+# be defined in TEST_TOOL_ROOTS. If a test with the same name exists, it should be defined in
+# TEST_ROOTS.
+# Note: Static analysis tools are in fact executables linked with the Pin Static Analysis Library.
+# This library provides a subset of the Pin APIs which allows the tool to perform static analysis
+# of an application or dll. Pin itself is not used when this tool runs.
+SA_TOOL_ROOTS :=
+
+# This defines all the applications that will be run during the tests.
+APP_ROOTS := retire_test recover_test redirect_test exception_test illop_test
+
+# This defines any additional object files that need to be compiled.
+OBJECT_ROOTS :=
+
+# This defines any additional dlls (shared objects), other than the pintools, that need to be compiled.
+DLL_ROOTS :=
+
+# This defines any static libraries (archives), that need to be built.
+LIB_ROOTS :=
+
+###### Define the sanity subset ######
+
+# This defines the list of tests that should run in sanity. It should include all the tests listed in
+# TEST_TOOL_ROOTS and TEST_ROOTS excluding only unstable tests.
+SANITY_SUBSET := $(TEST_TOOL_ROOTS) $(TEST_ROOTS)
+
+COMMON_LIB_PATH  := ../pin_lib
+COMMON_LIB_CFILES   := $(wildcard $(COMMON_LIB_PATH)/*.cc)
+COMMON_LIB_OBJFILES := $(patsubst $(COMMON_LIB_PATH)/%.cc,$(OBJDIR)%.o,$(COMMON_LIB_CFILES))
+
+SOURCE_FILES := analysis_functions.cc globals.cc main_loop.cc exception_handling.cc scarab_interface.cc
+SOURCE_OBJFILES := $(patsubst %.cc,$(OBJDIR)%.o,$(SOURCE_FILES))
+
+SCARAB_DIR ?= ../../
+
+# Newer PIN/SDE kits add -Wno-dangling-pointer unconditionally (makefile.unix.config),
+# but that flag only exists in gcc >= 11; drop it on older gcc so the tool still builds.
+GCC_MAJOR := $(shell $(CXX) -dumpversion 2>/dev/null | cut -d. -f1)
+ifneq ($(GCC_MAJOR),)
+ifeq ($(shell test "$(GCC_MAJOR)" -lt 11 2>/dev/null && echo yes),yes)
+TOOL_CXXFLAGS := $(filter-out -Wno-dangling-pointer,$(TOOL_CXXFLAGS))
+endif
+endif
+
+# PinPlay: opt-in (ENABLE_PINPLAY=1, or the Docker/env convention
+# SCARAB_ENABLE_PINPLAY) so the exec-driven tool can replay a pinball for
+# deterministic, host-independent runs. Requires PIN_ROOT to point at an SDE
+# pinkit (sde-example/ + pinplay/); off by default so a plain PIN kit still builds.
+ifdef SCARAB_ENABLE_PINPLAY
+ENABLE_PINPLAY := 1
+endif
+PINPLAY_LINK_DEPS :=
+ifdef ENABLE_PINPLAY
+SDE_ROOT=$(PIN_ROOT)/sde-example
+PINPLAY_ROOT=$(PIN_ROOT)/pinplay
+TOOL_CXXFLAGS += -I$(SDE_ROOT)/include -I$(PINPLAY_ROOT)/include -DSDE_INIT -DPINPLAY -DENABLE_PINPLAY
+# pinplay/sde listed twice to break their circular dependency (per SDE example)
+PINPLAY_LIBS=-L$(SDE_ROOT)/lib/$(TARGET) -L$(PINPLAY_ROOT)/$(TARGET) -lpinplay -lsde -lpinplay -lsde -lbz2 -lzlib
+PINPLAY_LINK_DEPS=$(PINPLAY_ROOT)/$(TARGET)/libpinplay.a $(SDE_ROOT)/lib/$(TARGET)/libsde.a
+endif
+
+# Objects carry no record of the flags that built them, so flipping PinPlay used
+# to re-link only: the tool kept whichever variant the existing objects were, and
+# the mismatch surfaced at run time -- a plain-built object linked without libsde
+# dies with `cannot locate symbol "_Z8sde_initv"`, and the reverse silently keeps
+# an SDE tool in a tree someone thought they had switched back. Name a stamp file
+# after the mode so switching invalidates every object.
+PINPLAY_MODE := $(if $(ENABLE_PINPLAY),pinplay,plain)
+BUILD_MODE_STAMP := $(OBJDIR)build_mode.$(PINPLAY_MODE)
+
+$(BUILD_MODE_STAMP):
+	$(info pin_exec build mode is $(PINPLAY_MODE); rebuilding objects)
+	@mkdir -p $(OBJDIR)
+	@rm -f $(OBJDIR)build_mode.*
+	@touch $@
+
+#allow deprecated-declarations to enable compiling with newer PIN version e.g. 3.15 that define new APIs
+TOOL_CXXFLAGS += -std=c++14 -g3 -static -I$(SCARAB_DIR) -Wno-error=deprecated-declarations
+TOOL_LDFLAGS += -std=c++14
+
+##############################################################
+#
+# Build rules
+#
+##############################################################
+
+# This section contains the build rules for all binaries that have special build rules.
+# See makefile.default.rules for the default build rules.
+
+.PHONY: commonlibs pin_exec debug_print debug_gdb debug
+
+DEBUG_PRINT_FLAGS := -DDEBUG_PRINT=true
+DEBUG_GDB_FLAGS := -O0
+
+debug_print: TOOL_CXXFLAGS += $(DEBUG_PRINT_FLAGS)
+debug_print: objects libs dlls apps tools
+
+debug_gdb: TOOL_CXXFLAGS += $(DEBUG_GDB_FLAGS)
+debug_gdb: objects libs dlls apps tools
+
+debug: TOOL_CXXFLAGS += $(DEBUG_PRINT_FLAGS)
+debug: TOOL_CXXFLAGS += $(DEBUG_GDB_FLAGS)
+debug: objects libs dlls apps tools
+
+pin_exec: $(OBJDIR)pin_exec.so
+
+$(OBJDIR)%.o: $(COMMON_LIB_PATH)/%.cc $(BUILD_MODE_STAMP)
+	$(CXX) $(TOOL_CXXFLAGS) $(COMP_OBJ)$@ $< -MMD -DPIN_COMPILE
+
+$(OBJDIR)%.o: %.cc $(BUILD_MODE_STAMP)
+	$(CXX) $(TOOL_CXXFLAGS) $(COMP_OBJ)$@ $< -MMD -DPIN_COMPILE
+
+commonlibs: $(COMMON_LIB_OBJFILES)
+
+# Build the tool as a dll (shared object).
+# overriding rule in makefile.default.rules
+$(OBJDIR)pin_exec$(PINTOOL_SUFFIX): $(OBJDIR)pin_exec$(OBJ_SUFFIX) $(SOURCE_OBJFILES) commonlibs $(PINPLAY_LINK_DEPS)
+	$(info invoking link)
+	$(LINKER) $(TOOL_LDFLAGS) $(LINK_EXE)$@ $< $(SOURCE_OBJFILES) $(COMMON_LIB_OBJFILES) $(TOOL_LPATHS) $(PINPLAY_LIBS) $(TOOL_LIBS)
+
+
+$(OBJDIR)pin_exec$(OBJ_SUFFIX):pin_exec.cpp $(BUILD_MODE_STAMP)
+	$(info invoking compile)
+	$(CXX) $(TOOL_CXXFLAGS) $(COMP_OBJ)$@ $< -MD -DPIN_COMPILE
+
+-include $(OBJDIR)pin_exec.d
+# Header-dependency tracking for the tool sources and the shared pin_lib objects, so that changing
+# a shared header (e.g. ctype_pin_inst.h) rebuilds every dependent object instead of leaving a stale
+# one with a mismatched struct layout (which corrupts the pin<->scarab socket protocol).
+-include $(SOURCE_OBJFILES:.o=.d)
+-include $(COMMON_LIB_OBJFILES:.o=.d)
